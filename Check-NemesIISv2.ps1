@@ -33,7 +33,7 @@
 
 .EXAMPLE
     # Birden fazla sunucu, ozet CSV yonetim makinesine
-    $srv = 'SRV01','SRV02','ONLINEKAYIT'
+    $srv = 'SRV01','SRV02','SRV03'
     Invoke-Command -ComputerName $srv -FilePath .\Check-NemesIIS.ps1 |
         Select-Object * -ExcludeProperty RunspaceId |
         Export-Csv .\NemesIIS_Ozet.csv -NoTypeInformation -Encoding UTF8
@@ -168,7 +168,24 @@ if ($found.Count -eq 0 -and $lastHf -and $lastHf.InstalledOn -gt (Get-Date '2026
 # Varsayilan degerler (IIS yoksa bunlar 0 kalir)
 $sites = @(); $logFiles = @(); $hits = @(); $long = @(); $tempAsp = @(); $newScripts = @()
 $suspTemp = @(); $defHits = @(); $w3Children = @(); $w3Susp = @(); $vbcCount = 0
-$injected = @(); $cmdOut = @(); $usnHits = @(); $carrier = @(); $st2 = 0; $st4 = 0; $st5 = 0
+$injected = @(); $cmdOut = @(); $usnHits = @(); $carrier = @(); $st2 = 0; $st3 = 0; $st4 = 0; $st5 = 0; $stX = 0
+$ipCount = @{}
+
+# W3C log satirindan alan degeri: #Fields'tan indeks bulunur. URI'de bosluk olabilecegi icin
+# URI'den sonraki alanlar satir SONUNDAN, oncekiler BASINDAN sayilir.
+function Get-LogField {
+    param([string[]]$Fields, [string]$Line, [string]$Name)
+    if (-not $Fields) { return $null }
+    $idx = [array]::IndexOf($Fields, $Name)
+    if ($idx -lt 0) { return $null }
+    $parts = $Line -split ' '
+    $uri = [array]::IndexOf($Fields, 'cs-uri-stem'); if ($uri -lt 0) { $uri = [array]::IndexOf($Fields, 'cs-uri') }
+    if ($uri -ge 0 -and $idx -gt $uri) {
+        $pos = $parts.Count - ($Fields.Count - $idx)
+    } else { $pos = $idx }
+    if ($pos -ge 0 -and $pos -lt $parts.Count) { return $parts[$pos] }
+    return $null
+}
 
 # Kilitli dosyalari da okuyabilmek icin paylasimli okuma (salt okunur)
 function Read-BytesShared([string]$Path) {
@@ -181,6 +198,42 @@ function Read-BytesShared([string]$Path) {
     } catch { return ,([byte[]]@()) } finally { if ($fs) { $fs.Dispose() } }
 }
 $crashCount = 0; $wasCount = 0; $auditText = 'kontrol edilmedi'; $defStatus = 'kontrol edilmedi'
+
+# Plesk vhosts koku (Plesk yoksa $null)
+$pleskVhosts = $null
+foreach ($rk in 'HKLM:\SOFTWARE\WOW6432Node\PLESK\PSA Config\Config', 'HKLM:\SOFTWARE\PLESK\PSA Config\Config') {
+    $pk = Get-ItemProperty -Path $rk -ErrorAction SilentlyContinue
+    if ($pk -and $pk.HTTPD_VHOSTS_D) { $pleskVhosts = ([string]$pk.HTTPD_VHOSTS_D).TrimEnd('\'); break }
+}
+if (-not $pleskVhosts -and (Test-Path "$env:SystemDrive\Inetpub\vhosts")) { $pleskVhosts = "$env:SystemDrive\Inetpub\vhosts" }
+
+# IIS / Plesk log dosyasi adi: u_ex261209.log, ex261209.log, u_ex26120912.log (saatlik)
+$logNameRx = '^(u_)?ex\d{6,8}.*\.log$'
+
+# Bir sitenin olasi log klasorleri: IIS varsayilani + Plesk (vhosts\<domain>\logs)
+function Get-SiteLogDirs {
+    param($Id, $Name, $BaseLog, $PhysicalPath)
+    $c = New-Object System.Collections.Generic.List[string]
+    $c.Add((Join-Path $BaseLog ('W3SVC' + $Id)))
+    if ($pleskVhosts) {
+        $c.Add((Join-Path $pleskVhosts (Join-Path $Name 'logs')))
+        if ($PhysicalPath -and $PhysicalPath -like "$pleskVhosts\*") {
+            $rel  = $PhysicalPath.Substring($pleskVhosts.Length).TrimStart('\')
+            $dom  = ($rel -split '\\')[0]
+            if ($dom) { $c.Add((Join-Path $pleskVhosts (Join-Path $dom 'logs'))) }
+        }
+    }
+    return @($c | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique)
+}
+function Get-SiteLogFiles {
+    param([string[]]$Dirs)
+    $out = @()
+    foreach ($d in $Dirs) {
+        $out += @(Get-ChildItem -LiteralPath $d -Recurse -File -Filter *.log -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Name -match $logNameRx })
+    }
+    return $out
+}
 
 if ($iis) {
     # ---------------------------------------------------------- 2) SITELER & LOGLAR
@@ -198,18 +251,20 @@ if ($iis) {
                 PhysicalPath = [Environment]::ExpandEnvironmentVariables([string]$w.PhysicalPath)
                 LogEnabled   = $w.logFile.enabled
                 LogDir       = Join-Path $baseLog ('W3SVC' + $w.Id)
+                LogDirs      = Get-SiteLogDirs -Id $w.Id -Name $w.Name -BaseLog $baseLog -PhysicalPath ([Environment]::ExpandEnvironmentVariables([string]$w.PhysicalPath))
             }
         })
     }
 
     Out-Line ''
     Out-Line '[2] SITELER VE LOGLAR' 'Cyan'
+    if ($pleskVhosts) { Out-Line ("  Plesk vhosts koku: {0}  (site loglari burada da aranir)" -f $pleskVhosts) 'DarkGray' }
     foreach ($s in $sites) {
         Out-Line ("  {0,-22} Id={1,-3} {2,-8} Log={3,-5} {4}" -f $s.Name, $s.Id, $s.State, $s.LogEnabled, $s.Bindings)
     }
 
     foreach ($s in $sites) {
-        $logFiles += @(Get-ChildItem -Path $s.LogDir -Filter *.log | Where-Object { $_.LastWriteTime -ge $Since })
+        $logFiles += @(Get-SiteLogFiles -Dirs $s.LogDirs | Where-Object { $_.LastWriteTime -ge $Since })
     }
     $logFiles += @(Get-ChildItem -Path "$env:windir\System32\LogFiles\HTTPERR" -Filter *.log | Where-Object { $_.LastWriteTime -ge $Since })
     $logFiles = @($logFiles | Where-Object { $_ } | Sort-Object FullName -Unique)
@@ -222,9 +277,24 @@ if ($iis) {
         foreach ($lf in $logFiles) {
             $i++
             Write-Progress -Activity 'Log taramasi' -Status ("{0}/{1}  {2}" -f $i, $logFiles.Count, $lf.FullName) -PercentComplete ([int](100 * $i / $logFiles.Count))
-            # Tek gecis: NemesIIS desenleri + 2000+ karakterlik satirlar
-            foreach ($m in (Select-String -LiteralPath $lf.FullName -Pattern ($pattern + '|.{2000,}'))) {
-                if ($m.Line -match $pattern) { $hits += $m } else { $long += $m }
+            # Tek gecis: #Fields basliklari + NemesIIS desenleri + 2000+ karakterlik satirlar.
+            # Alan sirasi #Fields satirindan okunur (Plesk / ozel log formatlari icin).
+            $fl = $null
+            foreach ($m in (Select-String -LiteralPath $lf.FullName -Pattern ('^#Fields:|' + $pattern + '|.{2000,}'))) {
+                $ln = [string]$m.Line
+                if ($ln.StartsWith('#Fields:')) { $fl = @($ln.Substring(8).Trim() -split '\s+'); continue }
+                if ($ln.StartsWith('#')) { continue }
+                if ($ln -match $pattern) {
+                    $hits += $m
+                    $sc = Get-LogField -Fields $fl -Line $ln -Name 'sc-status'
+                    $ip = Get-LogField -Fields $fl -Line $ln -Name 'c-ip'
+                    if     ($sc -match '^2\d\d$') { $st2++ }
+                    elseif ($sc -match '^3\d\d$') { $st3++ }
+                    elseif ($sc -match '^4\d\d$') { $st4++ }
+                    elseif ($sc -match '^5\d\d$') { $st5++ }
+                    else                           { $stX++ }
+                    if ($ip) { if ($ipCount.ContainsKey($ip)) { $ipCount[$ip]++ } else { $ipCount[$ip] = 1 } }
+                } else { $long += $m }
             }
         }
         Write-Progress -Activity 'Log taramasi' -Completed
@@ -237,29 +307,26 @@ if ($iis) {
         if ($line.Length -gt 250) { $line = $line.Substring(0, 250) + '...' }
         Out-Line ("    {0}:{1}  {2}" -f (Split-Path $h.Path -Leaf), $h.LineNumber, $line) 'Red'
     }
-    foreach ($h in $hits) {
-        $f = ([string]$h.Line) -split ' '
-        if ($f.Count -ge 8) {
-            $sc = $f[-4]
-            if ($sc -match '^2\d\d$') { $st2++ } elseif ($sc -match '^4\d\d$') { $st4++ } elseif ($sc -match '^5\d\d$') { $st5++ }
-        }
-    }
     if ($hits.Count) {
-        Out-Line ("  Saldiri isteklerinin HTTP durumu: 2xx={0}  4xx={1}  5xx={2}  (durum kodu tek basina basari kaniti DEGILDIR)" -f $st2, $st4, $st5) 'Yellow'
+        Out-Line ("  Saldiri isteklerinin HTTP durumu: 2xx={0}  3xx={1}  4xx={2}  5xx={3}  okunamayan={4}  (durum kodu tek basina basari kaniti DEGILDIR)" -f $st2, $st3, $st4, $st5, $stX) 'Yellow'
+        if ($ipCount.Count) {
+            $topIps = @($ipCount.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10)
+            Out-Line ("  Saldiri kaynak IP'leri (c-ip, ilk 10): {0}" -f (($topIps | ForEach-Object { '{0} ({1})' -f $_.Key, $_.Value }) -join ', ')) 'Yellow'
+        }
     }
 
     # Log surekliligi (calisan siteler icin eksik gunler)
     Out-Line '  Log surekliligi (calisan siteler):'
     foreach ($s in ($sites | Where-Object { $_.State -eq 'Started' })) {
-        $names = @(Get-ChildItem -Path $s.LogDir -Filter *.log | ForEach-Object { $_.Name })
+        $names = @(Get-SiteLogFiles -Dirs $s.LogDirs | ForEach-Object { $_.Name })
         if ($names.Count -eq 0) {
-            Out-Line ("    {0,-22} hic log yok (trafik almiyor / WAF arkasinda olabilir)" -f $s.Name) 'Yellow'
+            Out-Line ("    {0,-22} hic log yok (trafik almiyor / log baska yerde / WAF arkasinda olabilir)" -f $s.Name) 'Yellow'
             continue
         }
         $missing = @()
         for ($d = $Since.Date; $d -le (Get-Date).Date; $d = $d.AddDays(1)) {
             $stamp = $d.ToString('yyMMdd')
-            if (($names -notcontains "u_ex$stamp.log") -and ($names -notcontains "ex$stamp.log")) { $missing += $d.ToString('MM-dd') }
+            if (-not ($names | Where-Object { $_ -match "^(u_)?ex$stamp" })) { $missing += $d.ToString('MM-dd') }
         }
         if ($missing.Count) { Out-Line ("    {0,-22} eksik gunler: {1}" -f $s.Name, ($missing -join ', ')) 'Yellow' }
         else                { Out-Line ("    {0,-22} eksiksiz" -f $s.Name) 'Green' }
@@ -323,6 +390,16 @@ if ($iis) {
                   Where-Object { $_.LastWriteTime -ge $FileSince -and $_.Name -notmatch $benign -and $_.Name -match $suspExt })
     Out-Line ("  C:\Windows\Temp supheli dosya: {0}" -f $suspTemp.Count) $(if ($suspTemp.Count) { 'Red' } else { 'Green' })
     $cmdOutRx = '^(o_[0-9a-z]{6}\.txt|n[0-9a-f]{12}\.txt|s\.b64|.*\.b64)$'
+    # App pool / Plesk (IWPD_*) kullanicilarinin kendi TEMP klasorleri de taranir
+    $extraTemps = @(Get-Item -Path "$env:SystemDrive\Users\*\AppData\Local\Temp", "$env:windir\ServiceProfiles\*\AppData\Local\Temp",
+                    "$env:SystemDrive\inetpub\temp" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $extraCmd = @()
+    foreach ($td in $extraTemps) {
+        $extraCmd += @(Get-ChildItem -LiteralPath $td -File -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+                       Where-Object { $_.LastWriteTime -ge $FileSince -and $_.Name -match $cmdOutRx })
+    }
+    $suspTemp = @($suspTemp + $extraCmd | Where-Object { $_ } | Sort-Object FullName -Unique)
+    if ($extraCmd.Count) { Out-Line ("  Kullanici/app pool TEMP klasorlerinde komut-cikti dosyasi: {0}" -f $extraCmd.Count) 'Red' }
     $cmdOut = @($suspTemp | Where-Object { $_.Name -match $cmdOutRx })
     foreach ($f in ($suspTemp | Sort-Object LastWriteTime | Select-Object -First 15)) {
         $tag = if ($f.Name -match $cmdOutRx) { '  <-- bilinen NemesIIS komut-cikti deseni' } else { '' }
@@ -448,7 +525,9 @@ if ($ReportPath) {
     W3wpSupheliSurec  = $w3Susp.Count
     W3wpVbc           = $vbcCount
     W3wpCokme         = $crashCount + $wasCount
-    SaldiriHTTP       = ('2xx={0} 4xx={1} 5xx={2}' -f $st2, $st4, $st5)
+    SaldiriHTTP       = ('2xx={0} 3xx={1} 4xx={2} 5xx={3} ?={4}' -f $st2, $st3, $st4, $st5, $stX)
+    SaldiriIP         = (@($ipCount.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 5 | ForEach-Object { '{0}({1})' -f $_.Key, $_.Value }) -join ' ')
+    PleskVhosts       = $pleskVhosts
     DerlemeKaniti     = $injected.Count
     KomutCiktiDosyasi = $cmdOut.Count
     UsnIzi            = $usnHits.Count
