@@ -43,7 +43,8 @@ param(
     [datetime]$Since     = '2026-12-01',
     [datetime]$FileSince = '2026-12-08',
     [string]$ReportPath,
-    [switch]$Usn      # NTFS USN gunlugunde silinmis komut-cikti dosyalarini ara (yavas olabilir)
+    [switch]$Usn,     # NTFS USN gunlugunde silinmis komut-cikti dosyalarini ara (yavas olabilir)
+    [switch]$NoZip    # Plesk'in .log.zip arsivlerini hic tarama (en hizli)
 )
 
 # ---------------------------------------------------------------- OTOMATIK YONETICI YUKSELTME
@@ -61,6 +62,7 @@ if (-not $currentIsAdmin -and -not $PSSenderInfo) {
                  '-FileSince', $FileSince.ToString('yyyy-MM-dd'))
     if ($ReportPath) { $argList += @('-ReportPath', ('"{0}"' -f $ReportPath)) }
     if ($Usn)        { $argList += '-Usn' }
+    if ($NoZip)      { $argList += '-NoZip' }
     Write-Host 'Yonetici yetkisi yok - UAC ile yonetici olarak yeniden baslatiliyor...' -ForegroundColor Yellow
     try {
         Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs -ErrorAction Stop
@@ -207,8 +209,6 @@ foreach ($rk in 'HKLM:\SOFTWARE\WOW6432Node\PLESK\PSA Config\Config', 'HKLM:\SOF
 }
 if (-not $pleskVhosts -and (Test-Path "$env:SystemDrive\Inetpub\vhosts")) { $pleskVhosts = "$env:SystemDrive\Inetpub\vhosts" }
 
-# IIS / Plesk log dosyasi adi: u_ex261209.log, ex261209.log, u_ex26120912.log (saatlik)
-$logNameRx = '^(u_)?ex\d{6,8}.*\.log$'
 
 # Bir sitenin olasi log klasorleri: IIS varsayilani + Plesk (vhosts\<domain>\logs)
 function Get-SiteLogDirs {
@@ -229,8 +229,10 @@ function Get-SiteLogFiles {
     param([string[]]$Dirs)
     $out = @()
     foreach ($d in $Dirs) {
-        $out += @(Get-ChildItem -LiteralPath $d -Recurse -File -Filter *.log -ErrorAction SilentlyContinue |
-                  Where-Object { $_.Name -match $logNameRx })
+        # Tum .log dosyalari + Plesk'in sikistirdigi eski loglar (.log.zip)
+        # (Plesk "MaxSize" rotasyonunda adlar tarih icermez: u_extend91.log)
+        $out += @(Get-ChildItem -LiteralPath $d -Recurse -File -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Name -match '\.log$' -or $_.Name -match '\.log\.zip$' })
     }
     return $out
 }
@@ -264,7 +266,10 @@ if ($iis) {
     }
 
     foreach ($s in $sites) {
-        $logFiles += @(Get-SiteLogFiles -Dirs $s.LogDirs | Where-Object { $_.LastWriteTime -ge $Since })
+        # Duz loglar $Since'ten, zip arsivleri sadece saldiri donemi ($FileSince) itibariyle
+        $logFiles += @(Get-SiteLogFiles -Dirs $s.LogDirs | Where-Object {
+            if ($_.Name -match '\.zip$') { (-not $NoZip) -and $_.LastWriteTime -ge $FileSince }
+            else { $_.LastWriteTime -ge $Since } })
     }
     $logFiles += @(Get-ChildItem -Path "$env:windir\System32\LogFiles\HTTPERR" -Filter *.log | Where-Object { $_.LastWriteTime -ge $Since })
     $logFiles = @($logFiles | Where-Object { $_ } | Sort-Object FullName -Unique)
@@ -273,33 +278,64 @@ if ($iis) {
     if ($logFiles.Count -gt 0) {
         $totalMB = [math]::Round((($logFiles | Measure-Object Length -Sum).Sum) / 1MB, 1)
         Write-Host ("  ...{0} log dosyasi ({1} MB) taraniyor, buyuk ortamlarda birkac dakika surebilir" -f $logFiles.Count, $totalMB) -ForegroundColor DarkGray
+        # Tek satiri isleyen blok (nokta ile cagrilir -> ayni kapsamda calisir)
+        $procLine = {
+            # Not: tip kisitlamasi YOK - nokta ile cagrildigi icin degiskenler cagiran kapsama sizar
+            param($ln, $src, $no)
+            $ln = [string]$ln
+            if ($ln.StartsWith('#Fields:')) { $fl = @($ln.Substring(8).Trim() -split '\s+'); return }
+            if ($ln.StartsWith('#')) { return }
+            $obj = [pscustomobject]@{ Path = $src; LineNumber = $no; Line = $ln }
+            if ($ln -match $pattern) {
+                $hits += $obj
+                $sc = Get-LogField -Fields $fl -Line $ln -Name 'sc-status'
+                $ip = Get-LogField -Fields $fl -Line $ln -Name 'c-ip'
+                if     ($sc -match '^2\d\d$') { $st2++ }
+                elseif ($sc -match '^3\d\d$') { $st3++ }
+                elseif ($sc -match '^4\d\d$') { $st4++ }
+                elseif ($sc -match '^5\d\d$') { $st5++ }
+                else                           { $stX++ }
+                if ($ip) { if ($ipCount.ContainsKey($ip)) { $ipCount[$ip]++ } else { $ipCount[$ip] = 1 } }
+            } else { $long += $obj }
+        }
+        $rxAll = New-Object System.Text.RegularExpressions.Regex (('^#Fields:|' + $pattern + '|.{2000,}'), [System.Text.RegularExpressions.RegexOptions]::Compiled)
+        $zipOk = $true
+        try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop } catch { $zipOk = $false }
+
         $i = 0
         foreach ($lf in $logFiles) {
             $i++
             Write-Progress -Activity 'Log taramasi' -Status ("{0}/{1}  {2}" -f $i, $logFiles.Count, $lf.FullName) -PercentComplete ([int](100 * $i / $logFiles.Count))
-            # Tek gecis: #Fields basliklari + NemesIIS desenleri + 2000+ karakterlik satirlar.
-            # Alan sirasi #Fields satirindan okunur (Plesk / ozel log formatlari icin).
+            # Alan sirasi her dosyanin kendi #Fields satirindan okunur (Plesk / ozel formatlar)
             $fl = $null
-            foreach ($m in (Select-String -LiteralPath $lf.FullName -Pattern ('^#Fields:|' + $pattern + '|.{2000,}'))) {
-                $ln = [string]$m.Line
-                if ($ln.StartsWith('#Fields:')) { $fl = @($ln.Substring(8).Trim() -split '\s+'); continue }
-                if ($ln.StartsWith('#')) { continue }
-                if ($ln -match $pattern) {
-                    $hits += $m
-                    $sc = Get-LogField -Fields $fl -Line $ln -Name 'sc-status'
-                    $ip = Get-LogField -Fields $fl -Line $ln -Name 'c-ip'
-                    if     ($sc -match '^2\d\d$') { $st2++ }
-                    elseif ($sc -match '^3\d\d$') { $st3++ }
-                    elseif ($sc -match '^4\d\d$') { $st4++ }
-                    elseif ($sc -match '^5\d\d$') { $st5++ }
-                    else                           { $stX++ }
-                    if ($ip) { if ($ipCount.ContainsKey($ip)) { $ipCount[$ip]++ } else { $ipCount[$ip] = 1 } }
-                } else { $long += $m }
+            if ($lf.Name -match '\.zip$') {
+                if (-not $zipOk) { continue }
+                $zip = $null
+                try {
+                    $zip = [System.IO.Compression.ZipFile]::OpenRead($lf.FullName)
+                    foreach ($e in $zip.Entries) {
+                        if ($e.Name -notmatch '\.log$') { continue }
+                        $fl = $null; $zn = 0
+                        $sr = New-Object System.IO.StreamReader($e.Open())
+                        while ($true) {
+                            $zl = $sr.ReadLine()
+                            if ($null -eq $zl) { break }
+                            $zn++
+                            if ($rxAll.IsMatch($zl)) { . $procLine $zl ($lf.FullName + '!' + $e.Name) $zn }
+                        }
+                        $sr.Dispose()
+                    }
+                } catch { } finally { if ($zip) { $zip.Dispose() } }
+            } else {
+                foreach ($m in (Select-String -LiteralPath $lf.FullName -Pattern ('^#Fields:|' + $pattern + '|.{2000,}'))) {
+                    . $procLine ([string]$m.Line) $lf.FullName $m.LineNumber
+                }
             }
         }
         Write-Progress -Activity 'Log taramasi' -Completed
     }
-    Out-Line ("  Taranan log dosyasi ({0:yyyy-MM-dd} sonrasi): {1}" -f $Since, $logFiles.Count)
+    $zipN = @($logFiles | Where-Object { $_.Name -match '\.zip$' }).Count
+    Out-Line ("  Taranan log dosyasi ({0:yyyy-MM-dd} sonrasi): {1}  (bunlarin {2} tanesi .zip arsiv)" -f $Since, $logFiles.Count, $zipN)
     Out-Line ("  NemesIIS desen eslesmesi : {0}" -f $hits.Count) $(if ($hits.Count) { 'Red' } else { 'Green' })
     Out-Line ("  2000+ karakter URL       : {0}" -f $long.Count) $(if ($long.Count) { 'Red' } else { 'Green' })
     foreach ($h in ($hits + $long | Select-Object -First 15)) {
@@ -318,15 +354,23 @@ if ($iis) {
     # Log surekliligi (calisan siteler icin eksik gunler)
     Out-Line '  Log surekliligi (calisan siteler):'
     foreach ($s in ($sites | Where-Object { $_.State -eq 'Started' })) {
-        $names = @(Get-SiteLogFiles -Dirs $s.LogDirs | ForEach-Object { $_.Name })
+        $sf = @(Get-SiteLogFiles -Dirs $s.LogDirs)
+        $names = @($sf | ForEach-Object { $_.Name })
         if ($names.Count -eq 0) {
             Out-Line ("    {0,-22} hic log yok (trafik almiyor / log baska yerde / WAF arkasinda olabilir)" -f $s.Name) 'Yellow'
+            continue
+        }
+        if (-not ($names | Where-Object { $_ -match '^(u_)?(ex|in|nc)\d{6}' })) {
+            # Boyut bazli rotasyon (MaxSize): dosya adinda tarih yok, gun gun kontrol edilemez
+            $recent = @($sf | Where-Object { $_.LastWriteTime -ge $Since } | Sort-Object LastWriteTime)
+            $newest = ($sf | Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime
+            Out-Line ("    {0,-22} boyut bazli rotasyon: {1} dosya {2:yyyy-MM-dd} sonrasi, en yeni yazma {3:yyyy-MM-dd HH:mm}" -f $s.Name, $recent.Count, $Since, $newest) 'Gray'
             continue
         }
         $missing = @()
         for ($d = $Since.Date; $d -le (Get-Date).Date; $d = $d.AddDays(1)) {
             $stamp = $d.ToString('yyMMdd')
-            if (-not ($names | Where-Object { $_ -match "^(u_)?ex$stamp" })) { $missing += $d.ToString('MM-dd') }
+            if (-not ($names | Where-Object { $_ -match "^(u_)?(ex|in|nc)$stamp" })) { $missing += $d.ToString('MM-dd') }
         }
         if ($missing.Count) { Out-Line ("    {0,-22} eksik gunler: {1}" -f $s.Name, ($missing -join ', ')) 'Yellow' }
         else                { Out-Line ("    {0,-22} eksiksiz" -f $s.Name) 'Green' }
