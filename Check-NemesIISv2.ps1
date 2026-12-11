@@ -116,6 +116,25 @@ if (Get-Command Get-WindowsFeature) {
     if ($comp.ASPNET   -eq 1) { $aspnet += 'ASPNET' }
 }
 
+# Ozellik listesi tek basina yeterli degil: bazi kurulumlarda Web-Asp-Net45 gorunmez ama
+# app pool'lar .NET Framework CLR (v4.0 / v2.0) ile ASP.NET kodu calistirir.
+# "No Managed Code" (bos) app pool'lar ASP.NET Core / statik icindir -> etkilenmez.
+$clrPools = @()
+if (Get-Service -Name W3SVC -ErrorAction SilentlyContinue) {
+    $appcmd = "$env:windir\System32\inetsrv\appcmd.exe"
+    if (Test-Path $appcmd) {
+        try {
+            [xml]$px = & $appcmd list apppool /xml 2>$null
+            [xml]$ax = & $appcmd list app /xml 2>$null
+            # Sadece bir sitenin/uygulamanin gercekten kullandigi pool'lar
+            $usedPools = @($ax.appcmd.APP | ForEach-Object { $_.'APPPOOL.NAME' } | Sort-Object -Unique)
+            $clrPools = @($px.appcmd.APPPOOL | Where-Object { $_.RuntimeVersion -match '^v[24]\.' -and $usedPools -contains $_.'APPPOOL.NAME' } |
+                          ForEach-Object { '{0}({1})' -f $_.'APPPOOL.NAME', $_.RuntimeVersion })
+        } catch { }
+    }
+}
+$aspnetUncertain = ($aspnet.Count -eq 0 -and $clrPools.Count -gt 0)
+
 # Beklenen Aralik 2026 KB (OS build + .NET surumune gore)
 $expected = @()
 switch ($build) {
@@ -147,8 +166,9 @@ $lastHf = Get-HotFix | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn
 $lastHfText = if ($lastHf) { '{0} ({1:yyyy-MM-dd})' -f $lastHf.HotFixID, $lastHf.InstalledOn } else { 'bilinmiyor' }
 
 if     (-not $iis)              { $exposure = 'ETKILENMEZ - IIS yok' }
-elseif ($aspnet.Count -eq 0)    { $exposure = 'ETKILENMEZ - ASP.NET Framework yok' }
 elseif ($found.Count -gt 0)     { $exposure = 'YAMALI' }
+elseif ($aspnetUncertain)       { $exposure = 'RISKLI OLABILIR - ASP.NET ozelligi gorunmuyor ama .NET CLR app pool var; yamayi kurun' }
+elseif ($aspnet.Count -eq 0)    { $exposure = 'ETKILENMEZ - ASP.NET Framework yok (tum app pool No Managed Code)' }
 elseif ($expected.Count -eq 0)  { $exposure = 'MANUEL DOGRULA - bu OS icin KB eslesmesi yok (MSRC)' }
 else                            { $exposure = 'RISKLI - Aralik 2026 yamasi bulunamadi' }
 
@@ -157,7 +177,8 @@ Out-Line '[1] MARUZIYET' 'Cyan'
 Out-Line ("  OS            : {0} (build {1})" -f $os.Caption, $build)
 Out-Line ("  .NET          : {0} (Release {1})" -f $netVer, $rel)
 Out-Line ("  IIS           : {0}" -f $iis)
-Out-Line ("  ASP.NET       : {0}" -f ($(if ($aspnet) { $aspnet -join ', ' } else { 'yok' })))
+Out-Line ("  ASP.NET       : {0}" -f ($(if ($aspnet) { $aspnet -join ', ' } else { 'ozellik yok' })))
+Out-Line ("  CLR app pool  : {0}" -f ($(if ($clrPools) { $clrPools -join ', ' } else { 'yok (No Managed Code)' })))
 Out-Line ("  Beklenen KB   : {0}" -f ($(if ($expected) { $expected -join ', ' } else { '-' })))
 Out-Line ("  Bulunan KB    : {0}" -f ($(if ($found) { $found -join ', ' } else { 'yok' })))
 Out-Line ("  Son guncelleme: {0}" -f $lastHfText)
@@ -337,7 +358,7 @@ if ($iis) {
     $zipN = @($logFiles | Where-Object { $_.Name -match '\.zip$' }).Count
     Out-Line ("  Taranan log dosyasi ({0:yyyy-MM-dd} sonrasi): {1}  (bunlarin {2} tanesi .zip arsiv)" -f $Since, $logFiles.Count, $zipN)
     Out-Line ("  NemesIIS desen eslesmesi : {0}" -f $hits.Count) $(if ($hits.Count) { 'Red' } else { 'Green' })
-    Out-Line ("  2000+ karakter URL       : {0}" -f $long.Count) $(if ($long.Count) { 'Red' } else { 'Green' })
+    Out-Line ("  2000+ karakter URL       : {0}  (bilgi amacli; tek basina saldiri sayilmaz - uzun arama/sorgu URL'leri olabilir)" -f $long.Count) $(if ($long.Count) { 'Yellow' } else { 'Green' })
     foreach ($h in ($hits + $long | Select-Object -First 15)) {
         $line = [string]$h.Line
         if ($line.Length -gt 250) { $line = $line.Substring(0, 250) + '...' }
@@ -512,11 +533,13 @@ if ($iis) {
 
 # ---------------------------------------------------------------- SONUC
 $iocCount = $hits.Count + $long.Count + $newScripts.Count + $suspTemp.Count + $defHits.Count + $w3Susp.Count
-if (-not $iis -or $aspnet.Count -eq 0) { $verdict = 'UYGULANMAZ - IIS/ASP.NET yok' }
+$anyEvidence = $hits.Count + $injected.Count + $carrier.Count + $w3Susp.Count + $cmdOut.Count + $usnHits.Count + $newScripts.Count + $suspTemp.Count + $defHits.Count
+if (-not $iis) { $verdict = 'UYGULANMAZ - IIS yok' }
+elseif ($aspnet.Count -eq 0 -and $clrPools.Count -eq 0 -and $anyEvidence -eq 0) { $verdict = 'UYGULANMAZ - ASP.NET Framework yok' }
 elseif (($w3Susp.Count + $cmdOut.Count + $usnHits.Count) -gt 0)         { $verdict = '4-KESIN ISTISMAR - komut calistirma izi var' }
 elseif (($injected.Count + $carrier.Count) -gt 0)                        { $verdict = '3-ISTISMAR EDILDI - saldiri kodu derlenmis (kod calismis)' }
 elseif (($newScripts.Count + $suspTemp.Count + $defHits.Count) -gt 0)    { $verdict = '2-SUPHELI - yeni script/temp dosyasi, manuel incele' }
-elseif (($hits.Count + $long.Count) -gt 0)                               { $verdict = '1-DENEME VAR - basari izi bulunamadi' }
+elseif ($hits.Count -gt 0)                                               { $verdict = '1-DENEME VAR - basari izi bulunamadi' }
 else                                                                      { $verdict = '0-BULGU YOK' }
 
 Out-Line ''
@@ -553,6 +576,7 @@ if ($ReportPath) {
     NETRelease        = $rel
     IIS               = $iis
     ASPNET            = ($aspnet -join ',')
+    CLRAppPool        = ($clrPools -join ',')
     BeklenenKB        = ($expected -join ',')
     BulunanKB         = ($found -join ',')
     SonGuncelleme     = $lastHfText
